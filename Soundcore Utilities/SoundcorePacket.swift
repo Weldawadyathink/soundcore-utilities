@@ -112,7 +112,8 @@ nonisolated enum SoundcorePacket {
 
     /// Fields of the 01 01 state dump whose offsets have been confirmed.
     struct StateDump: Equatable {
-        static let minimumLength = 141
+        // The last decoded field is at offset 148.
+        static let minimumLength = 149
         let body: [UInt8]
 
         init?(body: [UInt8]) {

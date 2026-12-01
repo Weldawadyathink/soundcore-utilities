@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import CoreBluetooth
 import Testing
 @testable import Soundcore_Utilities
 
@@ -143,6 +144,36 @@ struct SoundcorePacketTests {
 }
 
 struct DeviceIdentificationTests {
+    @Test @MainActor func renamedOrUnnamedA30IsRecognizedByService() {
+        let services = [BluetoothManager.a30ControlServiceUUID]
+        #expect(BluetoothManager.isSupportedDevice(name: "Vacation earbuds", serviceUUIDs: services))
+        #expect(BluetoothManager.isSupportedDevice(name: nil, serviceUUIDs: services))
+    }
+
+    @Test @MainActor func unrelatedBluetoothDevicesDoNotGetA30Commands() {
+        let genericServices = [CBUUID(string: "1800"), CBUUID(string: "180F"), CBUUID(string: "FF00")]
+        #expect(!BluetoothManager.isSupportedDevice(name: "Travel speaker", serviceUUIDs: genericServices))
+        #expect(!BluetoothManager.isSupportedDevice(name: "soundcore Liberty 4", serviceUUIDs: genericServices))
+        #expect(!BluetoothManager.isSupportedDevice(name: nil, serviceUUIDs: genericServices))
+        #expect(BluetoothManager.isSupportedDevice(name: "soundcore Sleep A30 LE", serviceUUIDs: []))
+    }
+
+    @Test @MainActor func freshInstallCanQueryA30ControlService() {
+        // The Classic control identity can expose only this vendor service.
+        // No services or peripheral identifiers have been learned on a new phone.
+        let services = BluetoothManager.connectedQueryUUIDs(learned: [])
+        #expect(services.contains(CBUUID(string: "0209F5DA-0000-1000-8000-00805F9B34FB")))
+    }
+
+    @Test @MainActor func restoredServicesDoNotReplaceBuiltInDiscovery() {
+        let learned = CBUUID(string: "12345678-0000-1000-8000-00805F9B34FB")
+        let control = CBUUID(string: "0209F5DA-0000-1000-8000-00805F9B34FB")
+        let services = BluetoothManager.connectedQueryUUIDs(learned: [learned, control, learned])
+        #expect(services.contains(learned))
+        #expect(services.contains(control))
+        #expect(Set(services).count == services.count)
+    }
+
     @Test func recognisesA30Names() {
         #expect(BluetoothManager.looksLikeA30("soundcore Sleep A30"))
         #expect(BluetoothManager.looksLikeA30("soundcore Sleep A30 LE"))

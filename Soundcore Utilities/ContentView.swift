@@ -2,8 +2,8 @@
 //  ContentView.swift
 //  Soundcore Utilities
 //
-//  The user-facing screen. It assumes a single Sleep A30, connects to it on
-//  its own, and offers plain buttons for the commands we understand. The
+//  The user-facing screen lists visible devices, connects to a Sleep A30 on
+//  its own, and offers controls only after the earbuds respond. The
 //  diagnostic screens live behind developer mode (see SettingsView).
 //
 
@@ -21,9 +21,12 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 20) {
                     StatusCard()
-                    if bluetooth.phase == .ready {
+                    if bluetooth.hasSupportedControls {
                         ControlsView()
+                            .disabled(bluetooth.shortcutInProgress)
                     }
+                    DeviceBrowserView()
+                        .disabled(bluetooth.shortcutInProgress)
                 }
                 .padding()
             }
@@ -63,12 +66,10 @@ struct ContentView: View {
                 }
             }
             .task {
-                bluetooth.autoConnect()
+                bluetooth.setForegroundActive(scenePhase == .active)
             }
             .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active, bluetooth.phase != .ready {
-                    bluetooth.autoConnect()
-                }
+                bluetooth.setForegroundActive(newPhase == .active)
             }
         }
     }
@@ -128,12 +129,12 @@ struct StatusCard: View {
         case .idle: return "Not connected"
         case .bluetoothOff: return "Bluetooth is off"
         case .unauthorized: return "Bluetooth access needed"
-        case .searching: return "Looking for your Sleep A30…"
+        case .searching: return "Looking for Soundcore controls…"
         case .connecting: return "Connecting…"
         case .discovering, .probing: return "Getting ready…"
-        case .ready: return "Connected"
-        case .notFound: return "Sleep A30 not found"
-        case .failed: return "Connection failed"
+        case .ready: return "Soundcore controls ready"
+        case .notFound: return "Soundcore controls not found"
+        case .failed: return "Controls unavailable"
         }
     }
 
@@ -147,7 +148,7 @@ struct StatusCard: View {
             }
             return parts.isEmpty ? nil : parts.joined(separator: ". ")
         case .notFound:
-            return "Take the earbuds out of the case and check they are connected in Settings › Bluetooth, then try again."
+            return "Your earbuds can be connected for audio while their controls are unavailable. Check the devices below. If your A30 appears only as a playback destination, disconnect and reconnect it in Settings › Bluetooth, then return here."
         case .idle:
             return "Pair your Sleep A30 in Settings › Bluetooth. The app finds it automatically."
         case .bluetoothOff:
@@ -467,7 +468,7 @@ struct SettingsView: View {
             }
             .confirmationDialog("Forget the learned earbuds?", isPresented: $showForgetConfirmation, titleVisibility: .visible) {
                 Button("Forget earbuds", role: .destructive) {
-                    bluetooth.disconnect()
+                    bluetooth.releaseConnection()
                     bluetooth.forgetLearnedDevice()
                     bluetooth.autoConnect()
                 }

@@ -18,8 +18,38 @@ labelled state snapshots taken with this app's developer tools. Nothing is from 
 - Service `0209F5DA-0000-1000-8000-00805F9B34FB`: characteristic `7777` (write, write without
   response) carries commands, `8888` (read, notify) carries replies. ATT handles 0xA102 / 0xA105.
   A second service `66666666-…` / `77777777-…` is not the control channel.
-- The app does not hard-code any of the above. It ranks writable characteristics structurally,
-  probes each with `01 01`, and remembers the identity that answers.
+- The app includes the model's control service UUID in its system-connected query, so a fresh
+  install or new phone can find the bridged identity without previously learned services.
+  No individual peripheral identifier, address, or serial number is hard-coded. Currently
+  connected A30 identities take priority over the saved identity, and the system query repeats
+  during a search to catch earbuds that reconnect after it starts. The app ranks writable
+  characteristics structurally, probes each with `01 01`, and remembers the identity that answers.
+  A silent LE identity is skipped during automatic connection rather than reported as ready.
+- The manager queries connected peripherals only during foreground use or an action; it does
+  not register for connection events or restore idle Bluetooth sessions. A dedicated query
+  for the control service identifies renamed or unnamed A30 candidates. The visible device list is not
+  name-filtered; manual inspection checks the device name/control service before any protocol writes.
+  The audio destination comes from AVAudioSession and is not assumed to be a CoreBluetooth identity.
+
+## Background command verification
+
+Foreground UI and queued/running actions own leases on one app-local control session. Releasing
+the last lease cancels scans/tasks, unsubscribes replies and calls `cancelPeripheralConnection`.
+This is a local release, not an unpair or a request to disconnect the phone's audio link. Pending
+release callbacks are tracked so a later action cannot reuse a peripheral before release finishes.
+Late discovery/descriptor callbacks cannot resubscribe a released session. Readings survive local
+release so reading intents can return their results, but are cleared when establishing a new session.
+
+Shortcuts use the same control channel, with service-filtered background scanning and explicit
+notification/write-readiness waits. A live CoreBluetooth connection does not prove the earbuds
+still respond after suspension. Audio-source changes therefore request a fresh `01 01` dump,
+skip the write if already in the requested mode, otherwise send `01 A9` and request another dump.
+The empty `01 A9` acknowledgement from captures completes the write wait but does not by itself
+prove the mode changed. A matching `01 14` update can also acknowledge the write. Missing acks
+are followed by readback; failed verification permits one control-channel reconnect and retry.
+Success requires fresh reported state, a valid checksum, and a complete state-dump body (at least
+149 bytes, through the highest decoded offset 148). The operation has a finite background budget
+and preserves its diagnostic trace locally. Locked-phone behavior still needs hardware validation.
 
 ## Framing
 

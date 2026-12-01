@@ -105,7 +105,7 @@ struct DeveloperBluetoothView: View {
                             Button("Probe again") { bluetooth.probeAgain() }
                                 .disabled(bluetooth.writeCandidates.isEmpty || bluetooth.phase == .probing)
                             Spacer()
-                            Button("Disconnect", role: .destructive) { bluetooth.disconnect() }
+                            Button("Release connection", role: .destructive) { bluetooth.releaseConnection() }
                         }
                         .buttonStyle(.bordered)
                         HStack {

@@ -14,12 +14,12 @@
 //  Classic link are answered; the LE GATT server accepts them silently.
 //  Transport bridging cannot join the two because the LE address is random.
 //
-//  Nothing device-specific is hard-coded. The manager:
-//    1. gathers every peripheral that could be a Sleep A30: the identity that
-//       answered last time, system-connected peripherals whose name matches
-//       (non-"LE" names first), then LE advertisements,
+//  No individual device identifier is hard-coded. The manager:
+//    1. queries the A30 control service and gathers system-connected peripherals
+//       whose name matches (non-"LE" names first), then the identity that answered
+//       last time and LE advertisements,
 //    2. connects to each in turn, discovers every service and characteristic,
-//       subscribes to anything that can notify, and learns the service UUIDs
+//       subscribes to its candidate reply channel, and learns the service UUIDs
 //       so the system-connected query can find the Classic identity,
 //    3. ranks writable characteristics structurally (write-without-response in
 //       a vendor service that also has a notify characteristic scores highest),
@@ -31,9 +31,11 @@
 //       whether the device actually responded.
 //
 
+import AVFAudio
 import CoreBluetooth
 import Foundation
 import Observation
+import UIKit
 
 struct DiscoveredPeripheral: Identifiable {
     let peripheral: CBPeripheral
@@ -158,6 +160,7 @@ enum A30Error: Error, CustomLocalizedStringResourceConvertible {
     case connectionFailed(String)
     case noResponse(String)
     case timedOut
+    case backgroundExpired
 
     var localizedStringResource: LocalizedStringResource {
         switch self {
@@ -167,6 +170,7 @@ enum A30Error: Error, CustomLocalizedStringResourceConvertible {
         case .connectionFailed(let message): return "Could not connect to the Sleep A30: \(message)"
         case .noResponse(let command): return "The earbuds did not confirm \(command)."
         case .timedOut: return "Timed out waiting for the Sleep A30."
+        case .backgroundExpired: return "The background action ran out of time before the earbuds could be verified. Open Headphone Control and check the connection."
         }
     }
 }
@@ -183,6 +187,8 @@ final class BluetoothManager: NSObject {
 
     private(set) var discovered: [DiscoveredPeripheral] = []
     private(set) var systemConnected: [CBPeripheral] = []
+    private(set) var playbackOutputs: [PlaybackOutput] = []
+    @ObservationIgnored private var serviceMatchedIdentifiers: Set<UUID> = []
 
     private(set) var phase: ConnectionPhase = .idle
     private(set) var connectedPeripheral: CBPeripheral?
@@ -208,36 +214,47 @@ final class BluetoothManager: NSObject {
 
     @ObservationIgnored private var central: CBCentralManager!
     @ObservationIgnored private var pendingServiceDiscovery = 0
-    @ObservationIgnored private var inboundFrameCount = 0
+    @ObservationIgnored private var stateReplyCount = 0
     @ObservationIgnored private var pendingCommand: SoundcorePacket.Command?
     @ObservationIgnored private var pendingSnapshotLabel: String?
-    @ObservationIgnored private var followUpTask: Task<Void, Never>?
     @ObservationIgnored private var wantsAutoConnect = false
-    @ObservationIgnored private var reconnectAttempted = false
     @ObservationIgnored private var continueAfterDisconnect = false
     @ObservationIgnored private var searchTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var connectTimeoutTask: Task<Void, Never>?
     @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var ackTask: Task<Void, Never>?
-    @ObservationIgnored private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored private lazy var sessionOwnership = ControlSessionOwnership { [weak self] in
+        self?.releaseControlSession()
+    }
+    @ObservationIgnored private var releasingPeripherals: Set<UUID> = []
+    @ObservationIgnored private var pendingManualConnection: CBPeripheral?
+    private(set) var shortcutInProgress = false
+    @ObservationIgnored private var shortcutDeadline: ContinuousClock.Instant?
+    @ObservationIgnored private var shortcutExpired = false
+    @ObservationIgnored private var shortcutBackgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     static let searchTimeout: Duration = .seconds(12)
     static let connectTimeout: Duration = .seconds(10)
     static let learnedServicesKey = "learnedServiceUUIDs"
     static let knownGoodIdentifierKey = "knownGoodPeripheralIdentifier"
     static let snapshotsKey = "stateSnapshots"
-    static let probeTimeout: Duration = .milliseconds(1500)
-    static let ackTimeout: Duration = .milliseconds(2500)
+    static let lastShortcutReportKey = "lastShortcutReport"
+    static let probeTimeout: Duration = .seconds(4)
+    static let ackTimeout: Duration = .seconds(6)
+
+    /// Model-level control service from the captures in PROTOCOL.md, shared by
+    /// A30 units. Include it before learning anything on this phone: the bridged
+    /// Classic identity may not expose any of the generic services below.
+    static let a30ControlServiceUUID = CBUUID(string: "0209F5DA-0000-1000-8000-00805F9B34FB")
 
     /// Services to ask the system about for "already connected" peripherals.
-    /// CoreBluetooth requires at least one UUID for that query, so this is a
-    /// wide net: the standard profiles plus the 16-bit vendor range Soundcore
-    /// products have been seen using.
+    /// The standard profiles and vendor services provide discovery fallbacks.
     static let candidateServiceUUIDs: [CBUUID] = [
+        a30ControlServiceUUID,
         CBUUID(string: "1800"), CBUUID(string: "1801"), CBUUID(string: "180A"), CBUUID(string: "180F"),
         CBUUID(string: "FF00"), CBUUID(string: "FF01"), CBUUID(string: "FF10"), CBUUID(string: "FFC0"),
         CBUUID(string: "FFE0"), CBUUID(string: "FFE5"), CBUUID(string: "FFF0"), CBUUID(string: "FEE7"),
-        CBUUID(string: "FE2C"), CBUUID(string: "FD2D"), CBUUID(string: "0000FF00-0000-1000-8000-00805F9B34FB"),
+        CBUUID(string: "FE2C"), CBUUID(string: "FD2D"),
     ]
 
     override init() {
@@ -329,15 +346,89 @@ final class BluetoothManager: NSObject {
         connectedPeripheral.map(Self.displayName)
     }
 
-    /// All service UUIDs worth asking the system about: the generic net plus whatever we have learned.
-    private var connectedQueryUUIDs: [CBUUID] {
-        var set = Self.candidateServiceUUIDs
-        for uuid in learnedServiceUUIDs where !set.contains(uuid) { set.append(uuid) }
-        return set
+    var hasSupportedControls: Bool {
+        phase == .ready && probeConfirmed == true
     }
 
-    private var vendorLearnedServiceUUIDs: [CBUUID] {
-        learnedServiceUUIDs.filter { !Self.isStandardService($0) }
+    static func isSupportedDevice(name: String?, serviceUUIDs: [CBUUID]) -> Bool {
+        looksLikeA30(name) || serviceUUIDs.contains(a30ControlServiceUUID)
+    }
+
+    private func isA30Candidate(_ peripheral: CBPeripheral) -> Bool {
+        Self.isSupportedDevice(name: peripheral.name, serviceUUIDs: peripheral.services?.map(\.uuid) ?? [])
+            || serviceMatchedIdentifiers.contains(peripheral.identifier)
+            || discovered.contains { $0.id == peripheral.identifier && Self.isSupportedDevice(name: $0.name, serviceUUIDs: $0.advertisedServices) }
+    }
+
+    /// Reads the route without activating an audio session or interrupting playback.
+    func refreshPlaybackRoute() {
+        guard sessionOwnership.hasDemand else { return }
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs.map {
+            PlaybackOutput(id: $0.uid, name: $0.portName, isBluetooth: [.bluetoothA2DP, .bluetoothHFP, .bluetoothLE].contains($0.portType))
+        }
+        if outputs != playbackOutputs {
+            playbackOutputs = outputs
+            append(.info, "Playback route: \(outputs.map(\.name).joined(separator: ", "))")
+        }
+    }
+
+    func refreshDevices() {
+        guard sessionOwnership.foregroundActive else { return }
+        refreshPlaybackRoute()
+        refreshSystemConnected()
+        autoConnect()
+    }
+
+    /// A user may inspect any visible peripheral. Services must identify an A30
+    /// before we subscribe or send any Soundcore packets.
+    func inspectDevice(_ peripheral: CBPeripheral) {
+        guard sessionOwnership.foregroundActive, !shortcutInProgress else { return }
+        cancelAutoConnect()
+        continueAfterDisconnect = false
+        connect(peripheral)
+    }
+
+    func setForegroundActive(_ active: Bool) {
+        sessionOwnership.setForegroundActive(active)
+        if active, !shortcutInProgress { refreshDevices() }
+    }
+
+    /// Releases only this central manager's local connection. No unpairing,
+    /// Bluetooth power changes, or audio-route changes are requested.
+    private func releaseControlSession() {
+        cancelAutoConnect()
+        continueAfterDisconnect = false
+        pendingManualConnection = nil
+        if isScanning { stopScan() }
+        let peripheral = connectedPeripheral
+        if let peripheral {
+            if peripheral.state == .connected {
+                for characteristic in characteristics where characteristic.isNotifying {
+                    peripheral.setNotifyValue(false, for: characteristic)
+                }
+            }
+            if peripheral.state != .disconnected {
+                releasingPeripherals.insert(peripheral.identifier)
+                central.cancelPeripheralConnection(peripheral)
+            }
+        }
+        connectedPeripheral = nil
+        resetPeripheralState(clearReadings: false)
+        systemConnected = []
+        discovered = []
+        phase = .idle
+        append(.info, "Released app-local control session; no idle monitoring")
+    }
+
+    /// All service UUIDs worth asking the system about: the generic net plus whatever we have learned.
+    private var connectedQueryUUIDs: [CBUUID] {
+        Self.connectedQueryUUIDs(learned: learnedServiceUUIDs)
+    }
+
+    static func connectedQueryUUIDs(learned: [CBUUID]) -> [CBUUID] {
+        var set = Self.candidateServiceUUIDs
+        for uuid in learned where !set.contains(uuid) { set.append(uuid) }
+        return set
     }
 
     private func learnServices(_ uuids: [CBUUID]) {
@@ -362,20 +453,14 @@ final class BluetoothManager: NSObject {
         append(.info, "Forgot learned services and known-good identity")
     }
 
-    /// Whether a GATT table looks like the one we learned from a Sleep A30.
-    private func gattMatchesLearned(_ services: [CBService]) -> Bool {
-        let present = Set(services.map(\.uuid))
-        let vendor = vendorLearnedServiceUUIDs
-        if !vendor.isEmpty { return vendor.allSatisfy(present.contains) }
-        return !learnedServiceUUIDs.isEmpty && learnedServiceUUIDs.allSatisfy(present.contains)
-    }
-
     // MARK: - Automatic flow
 
     /// Finds a Sleep A30, connects, discovers, and probes. Safe to call repeatedly.
     func autoConnect() {
+        guard sessionOwnership.hasDemand else { return }
+        refreshPlaybackRoute()
         wantsAutoConnect = true
-        reconnectTask?.cancel()
+        guard releasingPeripherals.isEmpty else { return }
         switch state {
         case .poweredOn:
             break
@@ -402,17 +487,15 @@ final class BluetoothManager: NSObject {
     /// Candidate identities in the order worth trying, excluding ones that already failed this attempt.
     private func nextCandidate() -> CBPeripheral? {
         var ordered: [CBPeripheral] = []
+        let named = systemConnected.filter { isA30Candidate($0) }
+        ordered += named.filter { !Self.isLEIdentityName($0.name) }
+        ordered += named.filter { Self.isLEIdentityName($0.name) }
+        // A restored identifier can belong to the old phone/pairing. Prefer
+        // identities iOS reports as connected now, even if we have never used them.
         if let identifier = knownGoodIdentifier {
             ordered += central.retrievePeripherals(withIdentifiers: [identifier])
         }
-        let named = systemConnected.filter { Self.looksLikeA30($0.name) }
-        ordered += named.filter { !Self.isLEIdentityName($0.name) }
-        ordered += named.filter { Self.isLEIdentityName($0.name) }
-        // Unnamed system peripherals are only worth a look once we know what an A30's GATT table looks like.
-        if !learnedServiceUUIDs.isEmpty {
-            ordered += systemConnected.filter { $0.name == nil }
-        }
-        ordered += discovered.filter { Self.looksLikeA30($0.name) }.map(\.peripheral)
+        ordered += discovered.filter { Self.isSupportedDevice(name: $0.name, serviceUUIDs: $0.advertisedServices) }.map(\.peripheral)
         var seen: Set<UUID> = []
         return ordered.first { peripheral in
             guard !triedIdentifiers.contains(peripheral.identifier), !seen.contains(peripheral.identifier) else { return false }
@@ -422,6 +505,7 @@ final class BluetoothManager: NSObject {
     }
 
     private func tryNextCandidate() {
+        guard sessionOwnership.hasDemand else { return }
         phase = .searching
         refreshSystemConnected()
         if let candidate = nextCandidate() {
@@ -432,9 +516,21 @@ final class BluetoothManager: NSObject {
         startScan()
         searchTimeoutTask?.cancel()
         searchTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.searchTimeout)
+            let deadline = ContinuousClock.now + Self.searchTimeout
+            // The Classic connection may appear after the search starts without
+            // any LE advertisement. Re-query it throughout the search window.
+            while ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.phase == .searching else { return }
+                self.refreshSystemConnected()
+                if let candidate = self.nextCandidate() {
+                    self.connect(candidate)
+                    return
+                }
+            }
             guard !Task.isCancelled, let self, self.phase == .searching else { return }
             self.stopScan()
+            self.wantsAutoConnect = false
             if self.triedIdentifiers.isEmpty {
                 self.phase = .notFound
                 self.append(.error, "Auto-connect: no Sleep A30 found within \(Self.searchTimeout)")
@@ -467,7 +563,6 @@ final class BluetoothManager: NSObject {
         wantsAutoConnect = false
         searchTimeoutTask?.cancel()
         connectTimeoutTask?.cancel()
-        reconnectTask?.cancel()
         if phase == .searching {
             stopScan()
             phase = .idle
@@ -484,14 +579,17 @@ final class BluetoothManager: NSObject {
     // MARK: - Manual actions (developer screen)
 
     func startScan() {
+        guard sessionOwnership.hasDemand else { return }
         guard state == .poweredOn else {
             append(.error, "Cannot scan: Bluetooth is \(Self.describe(state))")
             return
         }
         discovered.removeAll()
-        central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
+        let background = shortcutInProgress || UIApplication.shared.applicationState != .active
+        central.scanForPeripherals(withServices: background ? connectedQueryUUIDs : nil,
+                                   options: [CBCentralManagerScanOptionAllowDuplicatesKey: !background])
         isScanning = true
-        append(.info, "Scanning for LE advertisements")
+        append(.info, background ? "Scanning for known services in background" : "Scanning for LE advertisements")
     }
 
     func stopScan() {
@@ -500,12 +598,22 @@ final class BluetoothManager: NSObject {
     }
 
     func refreshSystemConnected() {
-        guard state == .poweredOn else { return }
-        systemConnected = central.retrieveConnectedPeripherals(withServices: connectedQueryUUIDs)
+        guard sessionOwnership.hasDemand, state == .poweredOn else { return }
+        let serviceMatches = central.retrieveConnectedPeripherals(withServices: [Self.a30ControlServiceUUID])
+        serviceMatchedIdentifiers = Set(serviceMatches.map(\.identifier))
+        var seen: Set<UUID> = []
+        let peripherals = central.retrieveConnectedPeripherals(withServices: connectedQueryUUIDs)
+            + serviceMatches
+        systemConnected = peripherals.filter { seen.insert($0.identifier).inserted }
         append(.info, "System reports \(systemConnected.count) connected peripheral(s): \(systemConnected.map(Self.displayName).joined(separator: ", "))")
     }
 
     func connect(_ peripheral: CBPeripheral) {
+        guard sessionOwnership.hasDemand else { return }
+        guard releasingPeripherals.isEmpty else {
+            pendingManualConnection = peripheral
+            return
+        }
         searchTimeoutTask?.cancel()
         if isScanning { stopScan() }
         if let current = connectedPeripheral, current != peripheral {
@@ -524,7 +632,7 @@ final class BluetoothManager: NSObject {
         connectTimeoutTask?.cancel()
         connectTimeoutTask = Task { [weak self] in
             try? await Task.sleep(for: Self.connectTimeout)
-            guard !Task.isCancelled, let self, self.phase == .connecting, self.connectedPeripheral == peripheral else { return }
+            guard !Task.isCancelled, let self, [.connecting, .discovering].contains(self.phase), self.connectedPeripheral == peripheral else { return }
             self.append(.error, "Connect to \(Self.displayName(peripheral)) timed out")
             self.central.cancelPeripheralConnection(peripheral)
             self.connectedPeripheral = nil
@@ -538,12 +646,9 @@ final class BluetoothManager: NSObject {
         }
     }
 
-    func disconnect() {
-        wantsAutoConnect = false
-        continueAfterDisconnect = false
-        guard let peripheral = connectedPeripheral else { return }
-        append(.info, "Disconnecting from \(Self.displayName(peripheral))")
-        central.cancelPeripheralConnection(peripheral)
+    func releaseConnection() {
+        guard !shortcutInProgress else { return }
+        releaseControlSession()
     }
 
     func select(writeCharacteristic characteristic: CBCharacteristic) {
@@ -569,6 +674,20 @@ final class BluetoothManager: NSObject {
 
     /// Sends a known command and tracks whether the earbuds acknowledge it.
     func send(command: SoundcorePacket.Command) {
+        guard !shortcutInProgress else {
+            append(.info, "A Shortcut is using the control channel; ignoring overlapping UI command")
+            return
+        }
+        Task {
+            do { _ = try await perform(command) }
+            catch {
+                lastCommandResult = CommandResult(command: command, status: .noResponse, date: Date())
+                append(.error, "UI command failed: \(error)")
+            }
+        }
+    }
+
+    private func sendTrackedCommand(_ command: SoundcorePacket.Command) {
         guard canSend else {
             append(.error, "Cannot send \(command.title): not ready")
             return
@@ -589,16 +708,13 @@ final class BluetoothManager: NSObject {
     /// Sets the once-asleep behaviour. The official app writes only the byte that
     /// changed; we write both so the result does not depend on prior state.
     func setAutoSwitch(_ option: SoundcorePacket.AutoSwitchOption) {
-        guard canSend else {
-            append(.error, "Cannot set auto-switch: not ready")
-            return
-        }
-        followUpTask?.cancel()
-        send(command: .sleepSettingsFlag(option.flag))
-        followUpTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(400))
-            guard !Task.isCancelled, let self, self.canSend else { return }
-            self.send(command: .autoSwitch(option.enabled ? 1 : 0))
+        guard !shortcutInProgress else { return }
+        Task {
+            do { try await performAutoSwitch(option) }
+            catch {
+                lastCommandResult = CommandResult(command: .autoSwitch(option.enabled ? 1 : 0), status: .noResponse, date: Date())
+                append(.error, "UI once-asleep command failed: \(error)")
+            }
         }
     }
 
@@ -606,11 +722,21 @@ final class BluetoothManager: NSObject {
 
     /// Connects if needed and returns once commands can be sent, or throws with a reason.
     func ensureReady(timeout: Duration = .seconds(15)) async throws {
-        if phase == .ready, canSend { return }
+        try checkShortcutLifetime()
+        let releaseDeadline = ContinuousClock.now + .seconds(3)
+        while !releasingPeripherals.isEmpty {
+            try await Task.sleep(for: .milliseconds(50))
+            try checkShortcutLifetime()
+            guard ContinuousClock.now < releaseDeadline else {
+                throw A30Error.connectionFailed("The previous control session has not finished releasing")
+            }
+        }
+        if hasSupportedControls, canSend { return }
         autoConnect()
         let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(100))
+            try await Task.sleep(for: .milliseconds(100))
+            try checkShortcutLifetime()
             switch phase {
             case .ready where canSend: return
             case .bluetoothOff: throw A30Error.bluetoothOff
@@ -626,11 +752,39 @@ final class BluetoothManager: NSObject {
     /// Sends a command and waits for the earbuds' acknowledgement.
     @discardableResult
     func perform(_ command: SoundcorePacket.Command) async throws -> CommandResult {
+        try await withShortcutSession {
+            if case .audioSource(let source) = command {
+                try await AudioSourceChange.run(to: source, read: {
+                    _ = try await self.performCommand(.requestState)
+                    return self.deviceState.audioSource
+                }, write: { value in
+                    _ = try await self.performCommand(.audioSource(value))
+                }, reconnect: {
+                    try await self.reconnectForShortcut()
+                })
+                let result = CommandResult(command: command, status: .acknowledged, date: Date())
+                lastCommandResult = result
+                append(.info, "Shortcut verified audio source: \(source.title)")
+                return result
+            }
+            return try await performCommand(command)
+        }
+    }
+
+    private func performCommand(_ command: SoundcorePacket.Command) async throws -> CommandResult {
         try await ensureReady()
-        send(command: command)
+        try await waitForNotifications()
+        try await waitForWriteCapacity()
+        sendTrackedCommand(command)
+        defer {
+            ackTask?.cancel()
+            pendingCommand = nil
+        }
         let deadline = ContinuousClock.now + Self.ackTimeout + .milliseconds(500)
         while ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(50))
+            try await Task.sleep(for: .milliseconds(50))
+            try checkShortcutLifetime()
+            guard canSend else { throw A30Error.connectionFailed("Control connection closed during the command") }
             if let result = lastCommandResult, result.command == command {
                 switch result.status {
                 case .acknowledged: return result
@@ -644,18 +798,176 @@ final class BluetoothManager: NSObject {
 
     /// Sets the once-asleep behaviour and waits for both writes to be acknowledged.
     func performAutoSwitch(_ option: SoundcorePacket.AutoSwitchOption) async throws {
-        try await perform(.sleepSettingsFlag(option.flag))
-        try await perform(.autoSwitch(option.enabled ? 1 : 0))
+        try await withShortcutSession {
+            _ = try await performCommand(.sleepSettingsFlag(option.flag))
+            _ = try await performCommand(.autoSwitch(option.enabled ? 1 : 0))
+        }
+    }
+
+    func performSleepTimer(enabled: Bool, minutes: UInt16? = nil) async throws {
+        try await withShortcutSession {
+            _ = try await performCommand(.requestState)
+            _ = try await performCommand(.sleepTimer(
+                enabled: enabled,
+                minutes: minutes ?? deviceState.sleepTimer?.minutes ?? 30,
+                flag: deviceState.sleepSettingsFlag ?? 0
+            ))
+        }
     }
 
     /// Refreshes everything the earbuds report: the state dump and the timer countdown.
-    func refreshStatus() async throws {
-        try await perform(.requestState)
-        try await perform(.querySleepTimer)
+    func refreshStatus() async throws -> A30State {
+        try await withShortcutSession {
+            _ = try await performCommand(.requestState)
+            _ = try await performCommand(.querySleepTimer)
+            return deviceState
+        }
+    }
+
+    func readSleepTimer() async throws -> SoundcorePacket.SleepTimerStatus? {
+        try await withShortcutSession {
+            _ = try await performCommand(.querySleepTimer)
+            return deviceState.sleepTimer
+        }
+    }
+
+    /// Serialize Shortcuts and hold a bounded execution assertion. Neither the
+    /// assertion nor bluetooth-central grants unlimited background execution.
+    private func withShortcutSession<T>(_ operation: () async throws -> T) async throws -> T {
+        let lease = sessionOwnership.acquireAction()
+        var reportStart: Date?
+        defer {
+            // A cancelled/timed-out waiter must not clear the running action's state.
+            if reportStart != nil {
+                ackTask?.cancel()
+                pendingCommand = nil
+                shortcutDeadline = nil
+                shortcutInProgress = false
+            }
+            sessionOwnership.releaseAction(lease)
+            if let reportStart {
+                let recent = log.filter { $0.date >= reportStart }.map { "\($0.date.ISO8601Format()) \($0.message)" }
+                UserDefaults.standard.set(recent.joined(separator: "\n"), forKey: Self.lastShortcutReportKey)
+                endShortcutBackgroundTask()
+            }
+        }
+        let queueDeadline = ContinuousClock.now + .seconds(30)
+        while shortcutInProgress {
+            try await Task.sleep(for: .milliseconds(100))
+            guard ContinuousClock.now < queueDeadline else { throw A30Error.timedOut }
+        }
+        try Task.checkCancellation()
+        shortcutInProgress = true
+        reportStart = Date()
+        shortcutExpired = false
+        shortcutDeadline = .now + .seconds(30)
+        if isScanning {
+            stopScan()
+            startScan()
+        }
+        ackTask?.cancel()
+        pendingCommand = nil
+        shortcutBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Sleep A30 Action") { [weak self] in
+            guard let self else { return }
+            self.shortcutExpired = true
+            self.releaseControlSession()
+            self.append(.error, "Action background execution expired")
+            self.endShortcutBackgroundTask()
+        }
+        append(.info, "Action started; app state=\(UIApplication.shared.applicationState.rawValue)")
+        do {
+            let result = try await operation()
+            append(.info, "Action completed")
+            return result
+        } catch {
+            cancelAutoConnect()
+            probeTask?.cancel()
+            if phase != .ready {
+                releaseControlSession()
+                phase = .failed("Action could not verify the earbuds. Try connecting in the app.")
+            }
+            append(.error, "Action failed: \(error)")
+            throw error
+        }
+    }
+
+    private func endShortcutBackgroundTask() {
+        if shortcutBackgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(shortcutBackgroundTask)
+            shortcutBackgroundTask = .invalid
+        }
+    }
+
+    private func checkShortcutLifetime() throws {
+        try Task.checkCancellation()
+        if shortcutInProgress, shortcutExpired || shortcutDeadline.map({ .now >= $0 }) == true {
+            throw A30Error.backgroundExpired
+        }
+    }
+
+    private func reconnectForShortcut() async throws {
+        try checkShortcutLifetime()
+        append(.info, "Shortcut: reconnecting control channel before one retry")
+        cancelAutoConnect()
+        continueAfterDisconnect = false
+        probeTask?.cancel()
+        if let peripheral = connectedPeripheral {
+            central.cancelPeripheralConnection(peripheral)
+            let deadline = ContinuousClock.now + .seconds(3)
+            while connectedPeripheral != nil {
+                try await Task.sleep(for: .milliseconds(50))
+                try checkShortcutLifetime()
+                guard ContinuousClock.now < deadline else { throw A30Error.connectionFailed("Disconnect did not finish") }
+            }
+        }
+        resetPeripheralState()
+        phase = .idle
+        try await ensureReady()
+    }
+
+    private func waitForNotifications() async throws {
+        guard let peripheral = connectedPeripheral, let service = selectedWriteCharacteristic?.service else {
+            throw A30Error.connectionFailed("No control channel")
+        }
+        let replies = (service.characteristics ?? []).filter {
+            $0.properties.contains(.notify) || $0.properties.contains(.indicate) || $0.uuid == CBUUID(string: "8888")
+        }
+        guard !replies.isEmpty else { throw A30Error.connectionFailed("No reply characteristic") }
+        for previous in characteristics where previous.isNotifying && !replies.contains(previous) {
+            peripheral.setNotifyValue(false, for: previous)
+        }
+        for reply in replies where !reply.isNotifying { peripheral.setNotifyValue(true, for: reply) }
+        let deadline = ContinuousClock.now + .seconds(4)
+        while !replies.contains(where: \.isNotifying) {
+            try await Task.sleep(for: .milliseconds(50))
+            try checkShortcutLifetime()
+            guard connectedPeripheral == peripheral, peripheral.state == .connected else {
+                throw A30Error.connectionFailed("Disconnected while enabling replies")
+            }
+            guard ContinuousClock.now < deadline else { throw A30Error.connectionFailed("Reply notifications did not become active") }
+        }
+    }
+
+    private func waitForWriteCapacity() async throws {
+        guard let peripheral = connectedPeripheral, let characteristic = selectedWriteCharacteristic else {
+            throw A30Error.connectionFailed("No write channel")
+        }
+        guard characteristic.properties.contains(.writeWithoutResponse) else { return }
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !peripheral.canSendWriteWithoutResponse {
+            try await Task.sleep(for: .milliseconds(50))
+            try checkShortcutLifetime()
+            guard peripheral.state == .connected, connectedPeripheral == peripheral else {
+                throw A30Error.connectionFailed("Disconnected while waiting to write")
+            }
+            guard ContinuousClock.now < deadline else { throw A30Error.connectionFailed("Bluetooth write queue did not become ready") }
+        }
     }
 
     /// Writes raw bytes to the selected characteristic.
     func send(_ data: Data) {
+        guard sessionOwnership.hasDemand else { return }
+        if shortcutInProgress, (try? checkShortcutLifetime()) == nil { return }
         guard let peripheral = connectedPeripheral, peripheral.state == .connected else {
             append(.error, "Not connected")
             return
@@ -715,10 +1027,16 @@ final class BluetoothManager: NSObject {
             "Phase: \(phase.label)",
         ]
         if let name = connectedDeviceName { lines.append("Earbuds: \(name)") }
+        lines.append("Playback: \(playbackOutputs.map(\.name).joined(separator: ", "))")
+        lines.append("System-connected: \(systemConnected.map(Self.displayName).joined(separator: ", "))")
+        lines.append("Nearby: \(discovered.map(\.name).joined(separator: ", "))")
         if let firmware = deviceState.firmwareLeft { lines.append("Firmware: \(firmware) / \(deviceState.firmwareRight ?? "?")") }
         if let probeConfirmed { lines.append("Probe answered: \(probeConfirmed)") }
         if let target = selectedWriteCharacteristic { lines.append("Write target: \(target.uuid.uuidString)") }
         if !learnedServiceUUIDs.isEmpty { lines.append("Learned services: \(learnedServiceUUIDs.map(\.uuidString).joined(separator: ", "))") }
+        if let report = UserDefaults.standard.string(forKey: Self.lastShortcutReportKey) {
+            lines.append("Last Shortcut run (saved on this phone):\n\(report)")
+        }
         return lines.joined(separator: "\n")
     }
 
@@ -768,21 +1086,22 @@ final class BluetoothManager: NSObject {
         }
     }
 
-    private func resetPeripheralState() {
+    private func resetPeripheralState(clearReadings: Bool = true) {
         probeTask?.cancel()
         ackTask?.cancel()
-        followUpTask?.cancel()
         services = []
         characteristics = []
         writeCandidates = []
         selectedWriteCharacteristic = nil
         probeConfirmed = nil
-        deviceState = A30State()
-        lastCommandResult = nil
+        if clearReadings {
+            deviceState = A30State()
+            lastCommandResult = nil
+        }
         pendingCommand = nil
         pendingSnapshotLabel = nil
         pendingServiceDiscovery = 0
-        inboundFrameCount = 0
+        stateReplyCount = 0
     }
 
     private static func isStandardService(_ uuid: CBUUID) -> Bool {
@@ -801,6 +1120,7 @@ final class BluetoothManager: NSObject {
             if characteristic.properties.contains(.write) { score += 1 }
             guard score > 0 else { return nil }
             if let service = characteristic.service {
+                if service.uuid == Self.a30ControlServiceUUID, characteristic.uuid == CBUUID(string: "7777") { score += 100 }
                 if !Self.isStandardService(service.uuid) { score += 2 }
                 let siblings = service.characteristics ?? []
                 if siblings.contains(where: { $0 != characteristic && ($0.properties.contains(.notify) || $0.properties.contains(.indicate)) }) {
@@ -814,6 +1134,7 @@ final class BluetoothManager: NSObject {
     }
 
     private func runProbe() async {
+        guard !Task.isCancelled, sessionOwnership.hasDemand, connectedPeripheral?.state == .connected else { return }
         guard !writeCandidates.isEmpty else {
             probeConfirmed = false
             phase = .failed("No writable characteristic found")
@@ -826,50 +1147,44 @@ final class BluetoothManager: NSObject {
         for candidate in writeCandidates {
             guard !Task.isCancelled, connectedPeripheral?.state == .connected else { return }
             selectedWriteCharacteristic = candidate.characteristic
-            let before = inboundFrameCount
+            do {
+                try await waitForNotifications()
+                try await waitForWriteCapacity()
+            } catch {
+                if Task.isCancelled { return }
+                append(.error, "Probe channel not ready: \(error)")
+                continue
+            }
+            let before = stateReplyCount
             append(.info, "Probe: trying \(candidate.characteristic.uuid)")
             send(SoundcorePacket.requestState)
             let deadline = ContinuousClock.now + Self.probeTimeout
             while ContinuousClock.now < deadline {
                 try? await Task.sleep(for: .milliseconds(100))
                 if Task.isCancelled { return }
-                if inboundFrameCount > before {
+                if stateReplyCount > before {
                     probeConfirmed = true
                     phase = .ready
+                    wantsAutoConnect = false
                     remember(knownGood: connectedPeripheral?.identifier)
                     append(.info, "Probe: earbuds answered on \(candidate.characteristic.uuid)")
                     try? await Task.sleep(for: .milliseconds(200))
-                    if !Task.isCancelled, canSend { send(SoundcorePacket.Command.querySleepTimer.data) }
+                    if !Task.isCancelled, canSend, !shortcutInProgress, pendingCommand == nil {
+                        send(SoundcorePacket.Command.querySleepTimer.data)
+                    }
                     return
                 }
             }
         }
         probeConfirmed = false
-        if wantsAutoConnect, let current = connectedPeripheral {
-            // This identity accepts writes but never answers. If iOS knows another
-            // A30 identity (typically the Classic one), move on to it.
-            triedIdentifiers.insert(current.identifier)
-            refreshSystemConnected()
-            if nextCandidate() != nil {
-                dropCurrentAndContinue(reason: "no answer to probe")
-                return
-            }
+        if wantsAutoConnect {
+            // A silent LE identity is not a working connection. Keep searching
+            // for the bridged identity, including one that appears later.
+            dropCurrentAndContinue(reason: "no answer to probe")
+            return
         }
-        selectedWriteCharacteristic = writeCandidates.first?.characteristic
-        phase = .ready
-        append(.error, "Probe: no candidate answered; defaulting to \(writeCandidates.first!.characteristic.uuid)")
-    }
-
-    private func scheduleReconnect() {
-        guard wantsAutoConnect, !reconnectAttempted else { return }
-        reconnectAttempted = true
-        reconnectTask?.cancel()
-        reconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled, let self else { return }
-            self.append(.info, "Auto-connect: retrying after disconnect")
-            self.autoConnect()
-        }
+        phase = .failed("The device is connected, but its Soundcore controls did not respond. Try reconnecting the earbuds in Settings › Bluetooth.")
+        append(.error, "Probe: no candidate answered")
     }
 
     // MARK: - Delegate handlers (run on the main actor)
@@ -878,10 +1193,17 @@ final class BluetoothManager: NSObject {
         state = central.state
         append(.info, "Bluetooth \(Self.describe(state))")
         if state == .poweredOn {
-            refreshSystemConnected()
+            if sessionOwnership.hasDemand { refreshSystemConnected() }
             if wantsAutoConnect { autoConnect() }
         } else {
             isScanning = false
+            systemConnected = []
+            discovered = []
+            releasingPeripherals = []
+            pendingManualConnection = nil
+            serviceMatchedIdentifiers = []
+            connectedPeripheral = nil
+            resetPeripheralState()
             if wantsAutoConnect {
                 phase = state == .unauthorized ? .unauthorized : .bluetoothOff
             }
@@ -889,6 +1211,7 @@ final class BluetoothManager: NSObject {
     }
 
     private func handleDiscovery(_ peripheral: CBPeripheral, advertisement: [String: Any], rssi: NSNumber) {
+        guard sessionOwnership.hasDemand, isScanning else { return }
         let advertisedName = advertisement[CBAdvertisementDataLocalNameKey] as? String
         let name = advertisedName ?? peripheral.name ?? "Unnamed"
         let servicesAdvertised = advertisement[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
@@ -912,22 +1235,25 @@ final class BluetoothManager: NSObject {
                 append(.info, "Found \(name) rssi=\(rssi) services=\(servicesAdvertised.map(\.uuidString).joined(separator: ","))")
             }
         }
-        if phase == .searching, Self.looksLikeA30(name), !triedIdentifiers.contains(peripheral.identifier) {
+        if wantsAutoConnect, phase == .searching, Self.isSupportedDevice(name: name, serviceUUIDs: servicesAdvertised), !triedIdentifiers.contains(peripheral.identifier) {
             append(.info, "Auto-connect: found \(name) by advertisement")
-            connect(peripheral)
+            learnServices(servicesAdvertised)
+            refreshSystemConnected()
+            // Prefer the system's bridged identity to the plain LE scan result.
+            if let candidate = nextCandidate() { connect(candidate) }
         }
     }
 
     private func handleConnected(_ peripheral: CBPeripheral) {
-        connectTimeoutTask?.cancel()
+        guard sessionOwnership.hasDemand, connectedPeripheral == peripheral else { return }
         phase = .discovering
-        reconnectAttempted = false
         append(.info, "Connected to \(Self.displayName(peripheral)); MTU no-rsp=\(peripheral.maximumWriteValueLength(for: .withoutResponse)) rsp=\(peripheral.maximumWriteValueLength(for: .withResponse))")
         peripheral.delegate = self
         peripheral.discoverServices(nil)
     }
 
     private func handleConnectFailure(_ peripheral: CBPeripheral, error: Error?) {
+        if finishReleasing(peripheral) { return }
         let message = error?.localizedDescription ?? "unknown error"
         append(.error, "Failed to connect to \(Self.displayName(peripheral)): \(message)")
         guard connectedPeripheral == peripheral else { return }
@@ -943,6 +1269,8 @@ final class BluetoothManager: NSObject {
     }
 
     private func handleDisconnect(_ peripheral: CBPeripheral, error: Error?) {
+        if finishReleasing(peripheral) { return }
+        guard peripheral.state == .disconnected else { return }
         append(error == nil ? .info : .error, "Disconnected from \(Self.displayName(peripheral))\(error.map { ": \($0.localizedDescription)" } ?? "")")
         guard connectedPeripheral == peripheral else { return }
         connectTimeoutTask?.cancel()
@@ -953,11 +1281,26 @@ final class BluetoothManager: NSObject {
             tryNextCandidate()
         } else {
             phase = .idle
-            scheduleReconnect()
+            wantsAutoConnect = false
         }
     }
 
+    private func finishReleasing(_ peripheral: CBPeripheral) -> Bool {
+        guard releasingPeripherals.remove(peripheral.identifier) != nil else { return false }
+        append(.info, "App-local release finished for \(Self.displayName(peripheral))")
+        if sessionOwnership.hasDemand {
+            if let pending = pendingManualConnection {
+                pendingManualConnection = nil
+                connect(pending)
+            } else if wantsAutoConnect {
+                autoConnect()
+            }
+        }
+        return true
+    }
+
     private func handleServices(_ peripheral: CBPeripheral, error: Error?) {
+        guard connectedPeripheral == peripheral, phase == .discovering else { return }
         if let error {
             phase = .failed("Service discovery failed")
             append(.error, "Service discovery failed: \(error.localizedDescription)")
@@ -965,6 +1308,18 @@ final class BluetoothManager: NSObject {
         }
         services = peripheral.services ?? []
         append(.info, "Discovered \(services.count) service(s): \(services.map(\.uuid.uuidString).joined(separator: ", "))")
+        guard Self.isSupportedDevice(name: peripheral.name, serviceUUIDs: services.map(\.uuid))
+                || discovered.contains(where: { $0.id == peripheral.identifier && Self.looksLikeA30($0.name) }) else {
+            if wantsAutoConnect {
+                dropCurrentAndContinue(reason: "Device does not identify as a Sleep A30")
+            } else {
+                connectedPeripheral = nil
+                central.cancelPeripheralConnection(peripheral)
+                resetPeripheralState()
+                phase = .failed("This device has no supported Soundcore Sleep A30 controls.")
+            }
+            return
+        }
         pendingServiceDiscovery = services.count
         for service in services {
             peripheral.discoverCharacteristics(nil, for: service)
@@ -975,6 +1330,7 @@ final class BluetoothManager: NSObject {
     }
 
     private func handleCharacteristics(_ peripheral: CBPeripheral, service: CBService, error: Error?) {
+        guard connectedPeripheral == peripheral, phase == .discovering, services.contains(service) else { return }
         if let error {
             append(.error, "Characteristic discovery failed for \(service.uuid): \(error.localizedDescription)")
         }
@@ -983,35 +1339,30 @@ final class BluetoothManager: NSObject {
         let vendorService = !Self.isStandardService(service.uuid)
         for characteristic in found {
             append(.info, "  \(service.uuid) / \(characteristic.uuid): \(Self.describe(characteristic.properties))")
-            // Subscribe to anything that can notify. In vendor services also try
-            // characteristics whose declared properties do not admit it: some
-            // firmware under-declares, and CoreBluetooth simply reports an error.
-            if characteristic.properties.contains(.notify) || characteristic.properties.contains(.indicate) || vendorService {
-                peripheral.setNotifyValue(true, for: characteristic)
-            }
+            // Reply subscriptions are enabled by waitForNotifications for the
+            // selected control channel, not every discovered service.
             if vendorService {
                 peripheral.discoverDescriptors(for: characteristic)
             }
         }
         pendingServiceDiscovery -= 1
         if pendingServiceDiscovery <= 0 {
-            if Self.looksLikeA30(peripheral.name) {
-                learnServices(services.map(\.uuid))
-            } else if wantsAutoConnect, !gattMatchesLearned(services) {
-                dropCurrentAndContinue(reason: "GATT table does not match a Sleep A30")
-                return
-            }
+            connectTimeoutTask?.cancel()
+            learnServices(services.map(\.uuid))
             rankWriteCandidates()
             probeTask?.cancel()
             probeTask = Task { [weak self] in
                 // Give the notification subscriptions a moment to settle before probing.
                 try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
                 await self?.runProbe()
             }
         }
     }
 
     private func handleValue(_ characteristic: CBCharacteristic, error: Error?) {
+        guard sessionOwnership.hasDemand, characteristic.service?.peripheral == connectedPeripheral,
+              characteristics.contains(characteristic) else { return }
         if let error {
             append(.error, "Read/notify error on \(characteristic.uuid): \(error.localizedDescription)")
             return
@@ -1019,10 +1370,10 @@ final class BluetoothManager: NSObject {
         let data = characteristic.value ?? Data()
         let parsed = SoundcorePacket.parse(data)
         append(.rx, "\(data.hexString)\(parsed.map { "  [\($0.summary)]" } ?? "") from \(characteristic.uuid)")
-        guard let parsed, parsed.direction == .inbound else { return }
-        inboundFrameCount += 1
+        guard let parsed, parsed.direction == .inbound, parsed.checksumValid else { return }
+        if SoundcorePacket.response(parsed, confirms: .requestState) { stateReplyCount += 1 }
         applyState(from: parsed)
-        if let pending = pendingCommand, pending.commandID == parsed.command {
+        if let pending = pendingCommand, SoundcorePacket.response(parsed, confirms: pending) {
             ackTask?.cancel()
             pendingCommand = nil
             lastCommandResult = CommandResult(command: pending, status: .acknowledged, date: Date())
@@ -1093,17 +1444,14 @@ final class BluetoothManager: NSObject {
     }
 
     private func handleDescriptors(_ peripheral: CBPeripheral, characteristic: CBCharacteristic, error: Error?) {
+        guard sessionOwnership.hasDemand, connectedPeripheral == peripheral,
+              characteristics.contains(characteristic) else { return }
         if let error {
             append(.error, "Descriptor discovery failed for \(characteristic.uuid): \(error.localizedDescription)")
             return
         }
         let descriptors = characteristic.descriptors ?? []
         append(.info, "  \(characteristic.uuid) descriptors: \(descriptors.map(\.uuid.uuidString).joined(separator: ", "))")
-        let hasCCCD = descriptors.contains { $0.uuid == CBUUID(string: CBUUIDClientCharacteristicConfigurationString) }
-        if hasCCCD, !characteristic.isNotifying {
-            append(.info, "  \(characteristic.uuid) has a CCCD; subscribing")
-            peripheral.setNotifyValue(true, for: characteristic)
-        }
     }
 
     /// Developer action: ask for notifications on every characteristic and log what CoreBluetooth says.
@@ -1198,6 +1546,7 @@ extension BluetoothManager: CBPeripheralDelegate {
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
         MainActor.assumeIsolated {
+            guard sessionOwnership.hasDemand, connectedPeripheral == peripheral else { return }
             append(.info, "Peripheral modified services; rediscovering")
             resetPeripheralState()
             phase = .discovering

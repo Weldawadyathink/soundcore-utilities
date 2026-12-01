@@ -5,7 +5,8 @@
 //  App Intents exposing every Sleep A30 command to Shortcuts and Siri. They
 //  run inside the app process, launched in the background when needed, and
 //  drive the shared BluetoothManager. The bluetooth-central background mode in
-//  Info.plist is what lets CoreBluetooth work during that background launch.
+//  Info.plist enables Bluetooth background events; each operation still has
+//  a finite execution budget and must verify the actual device response.
 //
 
 import AppIntents
@@ -69,6 +70,9 @@ enum OnceAsleepOption: String, AppEnum {
 // MARK: - Setting intents
 
 struct SetAudioSourceIntent: AppIntent {
+    static var openAppWhenRun: Bool { false }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+
     static let title: LocalizedStringResource = "Set Audio Source"
     static let description = IntentDescription("Switches the Sleep A30 between streaming from this iPhone and playing sounds stored on the earbuds.")
 
@@ -86,6 +90,9 @@ struct SetAudioSourceIntent: AppIntent {
 }
 
 struct SetNoiseCancellingIntent: AppIntent {
+    static var openAppWhenRun: Bool { false }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+
     static let title: LocalizedStringResource = "Set Noise Cancelling"
     static let description = IntentDescription("Turns the Sleep A30's noise cancelling on or off.")
 
@@ -103,6 +110,9 @@ struct SetNoiseCancellingIntent: AppIntent {
 }
 
 struct StartSleepTimerIntent: AppIntent {
+    static var openAppWhenRun: Bool { false }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+
     static let title: LocalizedStringResource = "Start Sleep Timer"
     static let description = IntentDescription("Starts the Sleep A30's sleep timer so sounds stop after the given number of minutes.")
 
@@ -114,29 +124,28 @@ struct StartSleepTimerIntent: AppIntent {
     }
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
-        let manager = BluetoothManager.shared
-        try await manager.ensureReady()
-        let flag = manager.deviceState.sleepSettingsFlag ?? 0
-        try await manager.perform(.sleepTimer(enabled: true, minutes: UInt16(minutes), flag: flag))
+        try await BluetoothManager.shared.performSleepTimer(enabled: true, minutes: UInt16(minutes))
         return .result(dialog: "Sleep timer set for \(minutes) minutes.")
     }
 }
 
 struct StopSleepTimerIntent: AppIntent {
+    static var openAppWhenRun: Bool { false }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+
     static let title: LocalizedStringResource = "Stop Sleep Timer"
     static let description = IntentDescription("Turns off the Sleep A30's sleep timer.")
 
     @MainActor func perform() async throws -> some IntentResult & ProvidesDialog {
-        let manager = BluetoothManager.shared
-        try await manager.ensureReady()
-        let flag = manager.deviceState.sleepSettingsFlag ?? 0
-        let minutes = manager.deviceState.sleepTimer?.minutes ?? 30
-        try await manager.perform(.sleepTimer(enabled: false, minutes: minutes, flag: flag))
+        try await BluetoothManager.shared.performSleepTimer(enabled: false)
         return .result(dialog: "Sleep timer off.")
     }
 }
 
 struct SetOnceAsleepIntent: AppIntent {
+    static var openAppWhenRun: Bool { false }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+
     static let title: LocalizedStringResource = "Set Once-Asleep Behavior"
     static let description = IntentDescription("Chooses what the Sleep A30 does when it detects you have fallen asleep.")
 
@@ -156,37 +165,45 @@ struct SetOnceAsleepIntent: AppIntent {
 // MARK: - Reading intents
 
 struct GetAudioSourceIntent: AppIntent {
+    static var openAppWhenRun: Bool { false }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+
     static let title: LocalizedStringResource = "Get Audio Source"
     static let description = IntentDescription("Returns whether the Sleep A30 is in Bluetooth or Local mode.")
 
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<AudioSourceOption> & ProvidesDialog {
-        let manager = BluetoothManager.shared
-        try await manager.refreshStatus()
-        let source = manager.deviceState.audioSource ?? .bluetooth
+        let state = try await BluetoothManager.shared.refreshStatus()
+        guard let source = state.audioSource else { throw A30Error.noResponse("audio source state") }
         return .result(value: AudioSourceOption(source), dialog: "Audio source is \(source.title).")
     }
 }
 
 struct GetNoiseCancellingIntent: AppIntent {
+    static var openAppWhenRun: Bool { false }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+
     static let title: LocalizedStringResource = "Get Noise Cancelling State"
     static let description = IntentDescription("Returns whether the Sleep A30's noise cancelling is on.")
 
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
-        let manager = BluetoothManager.shared
-        try await manager.refreshStatus()
-        let on = manager.deviceState.noiseCancelling ?? false
+        let state = try await BluetoothManager.shared.refreshStatus()
+        guard let on = state.noiseCancelling else { throw A30Error.noResponse("noise cancelling state") }
         return .result(value: on, dialog: "Noise cancelling is \(on ? "on" : "off").")
     }
 }
 
 struct GetSleepTimerIntent: AppIntent {
+    static var openAppWhenRun: Bool { false }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+
     static let title: LocalizedStringResource = "Get Sleep Timer"
     static let description = IntentDescription("Returns the minutes left on the Sleep A30's sleep timer, or 0 when it is off.")
 
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<Int> & ProvidesDialog {
-        let manager = BluetoothManager.shared
-        try await manager.perform(.querySleepTimer)
-        guard let timer = manager.deviceState.sleepTimer, timer.enabled else {
+        guard let timer = try await BluetoothManager.shared.readSleepTimer() else {
+            throw A30Error.noResponse("sleep timer state")
+        }
+        guard timer.enabled else {
             return .result(value: 0, dialog: "The sleep timer is off.")
         }
         let minutesLeft = Int((Double(timer.remainingSeconds) / 60).rounded(.up))
@@ -195,13 +212,14 @@ struct GetSleepTimerIntent: AppIntent {
 }
 
 struct GetA30StatusIntent: AppIntent {
+    static var openAppWhenRun: Bool { false }
+    static var authenticationPolicy: IntentAuthenticationPolicy { .alwaysAllowed }
+
     static let title: LocalizedStringResource = "Get Sleep A30 Status"
     static let description = IntentDescription("Returns a summary of the Sleep A30: audio source, noise cancelling, sleep timer, and battery.")
 
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        let manager = BluetoothManager.shared
-        try await manager.refreshStatus()
-        let state = manager.deviceState
+        let state = try await BluetoothManager.shared.refreshStatus()
         var parts: [String] = []
         if let source = state.audioSource { parts.append("Audio source: \(source.title)") }
         if let anc = state.noiseCancelling { parts.append("Noise cancelling: \(anc ? "on" : "off")") }
